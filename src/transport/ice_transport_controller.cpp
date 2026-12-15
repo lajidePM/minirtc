@@ -4030,6 +4030,15 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     }
     available_transport_bitrate_ = std::max<int64_t>(0, update.target_rate->target_rate.bps());
     target_bitrate_ = available_transport_bitrate_;
+    // [local patch] On direct (non-relay) paths the delay-based BWE starves the
+    // encoder on high-RTT WAN links (observed ~2 Mbps at RTT 40 ms). Floor the
+    // transport target so the encoder keeps a usable bitrate.
+    constexpr int64_t kWanDirectFloorBps = 12'000'000;
+    if (relay_path_state_.load(std::memory_order_acquire) == 0 &&
+        target_bitrate_ > 0 && target_bitrate_ < kWanDirectFloorBps) {
+      target_bitrate_ = kWanDirectFloorBps;
+      available_transport_bitrate_ = target_bitrate_;
+    }
     video_network_estimate_ = update.target_rate->network_estimate;
   }
   UpdateFecProtection();
