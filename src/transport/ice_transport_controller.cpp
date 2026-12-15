@@ -3995,6 +3995,13 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     congestion_window_size_ = *update.congestion_window;
     UpdateCongestedState();
   }
+  // [local patch 2] Direct paths keep a large congestion window so cwnd
+  // pushback does not throttle the encoder at high RTT.
+  if (update.congestion_window &&
+      relay_path_state_.load(std::memory_order_acquire) == 0) {
+    congestion_window_size_ = webrtc::DataSize::Bytes(4 * 1024 * 1024);
+    UpdateCongestedState();
+  }
 
   if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
     const DataRate data_rate = update.pacer_config->data_rate();
@@ -4033,13 +4040,28 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     // [local patch] On direct (non-relay) paths the delay-based BWE starves the
     // encoder on high-RTT WAN links (observed ~2 Mbps at RTT 40 ms). Floor the
     // transport target so the encoder keeps a usable bitrate.
-    constexpr int64_t kWanDirectFloorBps = 12'000'000;
-    if (relay_path_state_.load(std::memory_order_acquire) == 0 &&
-        target_bitrate_ > 0 && target_bitrate_ < kWanDirectFloorBps) {
+    constexpr int64_t kWanDirectFloorBps = 40'000'000;
+    const bool wan_direct = relay_path_state_.load(std::memory_order_acquire) == 0;
+    if (wan_direct && target_bitrate_ > 0 && target_bitrate_ < kWanDirectFloorBps) {
       target_bitrate_ = kWanDirectFloorBps;
       available_transport_bitrate_ = target_bitrate_;
     }
     video_network_estimate_ = update.target_rate->network_estimate;
+    // [local patch 2] Direct paths ignore transient loss/RTT signals and cwnd
+    // pushback so the adaptive policy does not downgrade to low bitrate/fps on
+    // high-RTT WAN links (fixed-budget, Moonlight-style behaviour).
+    if (wan_direct) {
+      {
+        std::unique_lock lock(stream_senders_mutex_);
+        cwnd_reduce_ratio_ = 0;
+      }
+      if (video_network_estimate_) {
+        auto sanitized = *video_network_estimate_;
+        sanitized.loss_rate_ratio = 0.0f;
+        sanitized.round_trip_time = webrtc::TimeDelta::Millis(30);
+        video_network_estimate_ = sanitized;
+      }
+    }
   }
   UpdateFecProtection();
 
